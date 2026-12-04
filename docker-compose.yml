@@ -41,7 +41,7 @@ networks:
 
 services:
   hammerola:
-    image: gitea.vvzvlad.xyz/projects/hammerola:latest
+    image: ghcr.io/wirenboard/hammerola:latest
     container_name: hammerola
     restart: always
     # The app runs as non-root user `app` (uid 1000): the entrypoint starts as
@@ -163,10 +163,10 @@ services:
       start_period: 30s
 
   # The hub's KiCad: kicad-cli behind HTTP (kicadsvc/server.py), kept out of the hub's image.
-  # Built and gated by image-check-publish.yml with the same tags as the hub's image. It runs
+  # Built and gated by .github/workflows/release-images.yml with the same tags as the hub's image. It runs
   # as the image's own `kicad` user, keeps nothing between requests and needs no volume.
   kicad:
-    image: gitea.vvzvlad.xyz/projects/hammerola-kicad:latest
+    image: ghcr.io/wirenboard/hammerola-kicad:latest
     container_name: hammerola_kicad
     restart: always
     security_opt:
