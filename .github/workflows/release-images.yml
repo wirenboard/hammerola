@@ -1,0 +1,175 @@
+name: Release images
+
+# A published GitHub release builds the hub's image and its KiCad sidecar's from the release's commit, checks both
+# the way .gitea/workflows/image-check-publish.yml does, and pushes them to ghcr.io as :<release tag> and :latest.
+# The .gitea workflows are the upstream's CI on Gitea; GitHub does not run them.
+on:
+  release:
+    types: [ published ]
+
+permissions:
+  contents: read   # checkout
+  packages: write  # push the images to ghcr.io
+
+# two releases published close together must not race: the older run finishing last would leave its :latest
+concurrency:
+  group: release-images
+  cancel-in-progress: false
+
+jobs:
+  hub:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    # ci/smoke.py refuses to start without it
+    env:
+      SMOKE_NAME: hammerola-smoke-${{ github.run_id }}
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Compute image tags
+      id: tags
+      # through env, not interpolated into the script: a tag name may carry $, backquotes and brackets
+      env:
+        RELEASE_TAG: ${{ github.event.release.tag_name }}
+        REPO: ${{ github.repository }}
+      run: |
+        IMAGE="ghcr.io/$(printf '%s' "$REPO" | tr 'A-Z' 'a-z')"
+        # a docker tag is [A-Za-z0-9_][A-Za-z0-9_.-]{0,127}
+        tag=$(printf '%s' "$RELEASE_TAG" | tr -c 'A-Za-z0-9_.-' '-' | sed 's/^[^A-Za-z0-9_]/_/' | cut -c1-100)
+        if [ "$tag" = "latest" ]; then tag="release-latest"; fi
+        # :latest last: the push goes left to right, so :latest moves only after the release's tag is there
+        echo "tags=$IMAGE:$tag $IMAGE:latest" >> "$GITHUB_OUTPUT"
+        echo "smoke=$IMAGE:$tag" >> "$GITHUB_OUTPUT"
+
+    - name: Build the Docker image
+      timeout-minutes: 20
+      env:
+        TAGS: ${{ steps.tags.outputs.tags }}
+      run: |
+        set -e
+        set -- $TAGS
+        [ "$#" -gt 0 ] || { echo "No tags to build" >&2; exit 1; }
+        tag_args=""
+        for tag in "$@"; do tag_args="$tag_args --tag $tag"; done
+        docker build --pull --memory=2g --memory-swap=2g . --file Dockerfile $tag_args
+
+    - name: Smoke-test the built image
+      # the gate between build and push: a red smoke means nothing reaches the registry
+      timeout-minutes: 15
+      env:
+        SMOKE_IMAGE: ${{ steps.tags.outputs.smoke }}
+      run: |
+        python3 ci/smoke.py
+
+    - name: Log in to the GitHub Container Registry   # only after the gate
+      uses: docker/login-action@v4
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+
+    - name: Push Docker images
+      timeout-minutes: 15
+      env:
+        TAGS: ${{ steps.tags.outputs.tags }}
+      run: |
+        # set -e: a failed push of the release's tag stops the loop before :latest
+        set -e
+        set -- $TAGS
+        [ "$#" -gt 0 ] || { echo "No tags to push" >&2; exit 1; }
+        for tag in "$@"; do docker push "$tag"; done
+
+  kicad:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    env:
+      KICAD_NAME: hammerola-kicad-${{ github.run_id }}
+      KICAD_PROBE_NAME: hammerola-kicad-probe-${{ github.run_id }}
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Free disk space
+      # kicad/kicad:10.0.6-full is about 7.5 GB unpacked: more than the runner has free
+      run: |
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        df -h /
+
+    - name: Compute the KiCad sidecar's image tags
+      id: tags
+      env:
+        RELEASE_TAG: ${{ github.event.release.tag_name }}
+        REPO: ${{ github.repository }}
+      run: |
+        IMAGE="ghcr.io/$(printf '%s' "$REPO" | tr 'A-Z' 'a-z')-kicad"
+        tag=$(printf '%s' "$RELEASE_TAG" | tr -c 'A-Za-z0-9_.-' '-' | sed 's/^[^A-Za-z0-9_]/_/' | cut -c1-100)
+        if [ "$tag" = "latest" ]; then tag="release-latest"; fi
+        echo "tags=$IMAGE:$tag $IMAGE:latest" >> "$GITHUB_OUTPUT"
+        echo "smoke=$IMAGE:$tag" >> "$GITHUB_OUTPUT"
+
+    - name: Build the KiCad sidecar image
+      timeout-minutes: 20
+      env:
+        TAGS: ${{ steps.tags.outputs.tags }}
+      run: |
+        set -e
+        set -- $TAGS
+        [ "$#" -gt 0 ] || { echo "No tags to build" >&2; exit 1; }
+        tag_args=""
+        for tag in "$@"; do tag_args="$tag_args --tag $tag"; done
+        docker build --pull --provenance=false kicadsvc --file kicadsvc/Dockerfile $tag_args
+
+    - name: Check the KiCad sidecar exports a board
+      # KiCad's own demo board through the sidecar's HTTP export, every 3D model found
+      timeout-minutes: 10
+      env:
+        KICAD_IMAGE: ${{ steps.tags.outputs.smoke }}
+      run: |
+        set -e
+        docker network create "$KICAD_NAME"
+        docker run -d --name "$KICAD_NAME" --network "$KICAD_NAME" \
+          --memory=1536m --memory-swap=1536m "$KICAD_IMAGE"
+        docker run --rm -i --name "$KICAD_PROBE_NAME" --network "$KICAD_NAME" \
+          --memory=96m --memory-swap=96m "$KICAD_IMAGE" \
+          python3 - "http://$KICAD_NAME:8080" <<'EOF'
+        import io, sys, tarfile, time, urllib.error, urllib.request
+        body = io.BytesIO()
+        with tarfile.open(fileobj=body, mode="w") as tar:
+            tar.add("/usr/share/kicad/demos/pic_programmer", arcname=".")
+        request = urllib.request.Request(
+            sys.argv[1] + "/export?board=pic_programmer.kicad_pcb&format=glb&flag=--subst-models",
+            data=body.getvalue(), method="POST")
+        for attempt in range(30):
+            try:
+                answer = urllib.request.urlopen(request, timeout=300).read()
+                break
+            except urllib.error.HTTPError as error:
+                sys.exit(f"the sidecar answered {error.code}: {error.read().decode()[-2000:]}")
+            except urllib.error.URLError:
+                time.sleep(1)
+        else:
+            sys.exit("the sidecar did not answer within 30 s of starting")
+        with tarfile.open(fileobj=io.BytesIO(answer)) as tar:
+            glb = tar.extractfile("export.glb").read()
+            output = tar.extractfile("output.txt").read().decode()
+        missing = [line for line in output.splitlines() if "Could not add 3D model" in line]
+        if not glb.startswith(b"glTF") or missing:
+            sys.exit(f"no GLB, or 3D models not found: {missing[:5]}\n{output[-2000:]}")
+        print(f"sidecar ok: {len(glb)} bytes of GLB, every 3D model found")
+        EOF
+
+    - name: Log in to the GitHub Container Registry   # only after the check
+      uses: docker/login-action@v4
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+
+    - name: Push the KiCad sidecar image
+      timeout-minutes: 15
+      env:
+        TAGS: ${{ steps.tags.outputs.tags }}
+      run: |
+        set -e
+        set -- $TAGS
+        [ "$#" -gt 0 ] || { echo "No tags to push" >&2; exit 1; }
+        for tag in "$@"; do docker push "$tag"; done
