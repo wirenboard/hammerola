@@ -4,6 +4,11 @@
 // :<тег релиза> и :latest только после своей проверки: хаб — ci/smoke.py,
 // сайдкар — экспорт демо-платы KiCad в GLB.
 //
+// После успешного пуша обоих образов сборка запускает деплой: джобу
+// pipelines/deploy-infra с ролью wb_hammerola на хосте wb_hammerola_vm
+// (wirenboard/infra, run.yaml), передавая ей оба образа по дайджестам.
+// Хост и тег должны быть в HostChoices/TagChoices deployInfra.groovy.
+//
 // Имена образов не настраиваются: ghcr.io/<org>/<repo> и ghcr.io/<org>/<repo>-kicad
 // из remote.origin.url, как делает jenkins-pipeline-lib.
 //
@@ -74,6 +79,14 @@ def pushBoth = { String image ->
     }
 }
 
+// Деплой идёт по дайджестам, а не по тегам: тег могут перезаписать, дайджест — нет.
+// RepoDigests появляется у локального образа после push.
+def digests = [:]
+def imageDigest = { String image ->
+    sh(returnStdout: true,
+       script: "docker inspect --format '{{index .RepoDigests 0}}' '${image}:${dockerTag}'").trim()
+}
+
 lock(resource: "release-images:${group}") {
     parallel(
         hub: {
@@ -114,6 +127,7 @@ lock(resource: "release-images:${group}") {
                         stage('Hub: push') {
                             timeout(time: 15, unit: 'MINUTES') {
                                 pushBoth(image)
+                                digests.hub = imageDigest(image)
                             }
                         }
                     } finally {
@@ -200,6 +214,7 @@ EOF
                         stage('KiCad: push') {
                             timeout(time: 15, unit: 'MINUTES') {
                                 pushBoth(image)
+                                digests.kicad = imageDigest(image)
                             }
                         }
                     } finally {
@@ -209,4 +224,24 @@ EOF
             }
         }
     )
+
+    // Оба образа собраны, проверены и запушены — выкатываем на сервер. Деплой внутри
+    // блокировки: релизы и их выкаты идут строго по одному. Красная джоба выката —
+    // красная сборка (propagate по умолчанию); прод остаётся как есть, см. её лог.
+    stage('Deploy') {
+        def extraVars = groovy.json.JsonOutput.toJson([
+            hammerola_image: digests.hub,
+            hammerola_kicad_image: digests.kicad,
+            release_images: ['hammerola_image', 'hammerola_kicad_image'],
+        ])
+        timeout(time: 30, unit: 'MINUTES') {
+            def handoff = build(job: 'pipelines/deploy-infra', wait: true, parameters: [
+                string(name: 'Host', value: 'wb_hammerola_vm'),
+                string(name: 'Tag', value: 'wb_hammerola'),
+                string(name: 'Branch', value: 'main'),
+                string(name: 'extra-var', value: extraVars),
+            ])
+            currentBuild.description = "${currentBuild.description} · deploy #${handoff.number}"
+        }
+    }
 }
